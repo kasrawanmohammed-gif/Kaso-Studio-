@@ -100,10 +100,17 @@ function resolveLocalAssetPath(urlPath: string, workDir: string, fallbackIndex: 
     }
   }
 
-  // Handle project-relative generated assets like /src/assets/images/...
-  if (urlPath.startsWith('/src/assets/')) {
-    const candidate = path.resolve(process.cwd(), urlPath.slice(1));
+  // Handle Vite-bundled or project-relative assets like /src/assets/..., /public/assets/..., or /assets/...
+  const cleanPath = urlPath.split('?')[0];
+  if (cleanPath.startsWith('/src/assets/')) {
+    const candidate = path.resolve(process.cwd(), cleanPath.slice(1));
     if (fs.existsSync(candidate)) return candidate;
+  }
+  if (cleanPath.startsWith('/assets/')) {
+    const publicCandidate = path.resolve(process.cwd(), 'public', cleanPath.slice(1));
+    if (fs.existsSync(publicCandidate)) return publicCandidate;
+    const distCandidate = path.resolve(process.cwd(), 'dist', cleanPath.slice(1));
+    if (fs.existsSync(distCandidate)) return distCandidate;
   }
 
   // Fallback to any image in src/assets/images if needed
@@ -121,7 +128,15 @@ function resolveLocalAssetPath(urlPath: string, workDir: string, fallbackIndex: 
 export interface StartExportPayload {
   edl: EditDecisionList;
   settings: ExportSettings;
-  shotSources: Array<{ shotId: string; url: string; label: string }>;
+  shotSources: Array<{
+    shotId: string;
+    url: string;
+    label: string;
+    isRealVideo?: boolean;
+    sourceInSec?: number;
+    hasAudio?: boolean;
+    cropRect?: { x: number; y: number; w: number; h: number };
+  }>;
   motionOverlays?: Array<{ layerId: string; startSec: number; durationSec: number; pngDataUrl: string }>;
 }
 
@@ -213,47 +228,84 @@ async function runRealFfmpegJob(job: InternalJob, payload: StartExportPayload): 
     const filterParts: string[] = [];
     const concatLabels: string[] = [];
 
-    // 1. Stage shot inputs
+    // 1. Stage shot inputs (real MP4 video stream with bar crop + editorial stage, or image still)
+    let hasRealVideoAudio = false;
+    let firstRealVideoIndex = -1;
+
     for (let i = 0; i < edl.shots.length; i++) {
       const shot = edl.shots[i];
       const sourceMeta = payload.shotSources.find((s) => s.shotId === shot.id);
       const localPath = resolveLocalAssetPath(sourceMeta?.url ?? '', workDir, i);
-      const duration = Math.max(0.5, Math.min(12, shot.durationSec));
+      const duration = Math.max(0.5, Math.min(30, shot.durationSec));
       const frames = Math.max(1, Math.round(duration * fps));
+      const isRealVideo = Boolean(sourceMeta?.isRealVideo && /\.(mp4|webm|mov)$/i.test(localPath));
 
-      args.push('-loop', '1', '-t', duration.toFixed(3), '-i', localPath);
+      if (isRealVideo) {
+        if (firstRealVideoIndex === -1) {
+          firstRealVideoIndex = i;
+          hasRealVideoAudio = Boolean(sourceMeta?.hasAudio);
+        }
+        const ss = Math.max(0, sourceMeta?.sourceInSec ?? shot.sourceInSec ?? 0);
+        args.push('-ss', ss.toFixed(3), '-t', duration.toFixed(3), '-i', localPath);
 
-      const zStart = Math.max(1.0, Math.min(1.35, shot.camera.zoomStart));
-      const zEnd = Math.max(1.0, Math.min(1.35, shot.camera.zoomEnd));
-      const zDelta = zEnd - zStart;
-      // Smooth linear/ease pan+zoom in FFmpeg zoompan
-      const zExpr = `${zStart.toFixed(3)}+(${zDelta.toFixed(3)})*(on/${frames})`;
+        const isEditorial = shot.stageStyle === 'editorial-dark' || shot.stageStyle === 'editorial-cream';
+        const padColor = shot.stageStyle === 'editorial-cream' ? '0xF4F0E8' : '0x070708';
+        const innerW = isEditorial ? Math.round((width * 0.87) / 2) * 2 : width;
+        const innerH = isEditorial ? Math.round((height * 0.575) / 2) * 2 : height;
+        const padY = isEditorial ? Math.round(height * 0.145) : '(oh-ih)/2';
 
-      const shotChain: string[] = [
-        `scale=${width}:${height}:force_original_aspect_ratio=increase`,
-        `crop=${width}:${height}`,
-        `zoompan=z='${zExpr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${width}x${height}:fps=${fps}`,
-        `setsar=1`,
-        `format=yuv420p`,
-      ];
+        const shotChain: string[] = [];
+        if (sourceMeta?.cropRect) {
+          const { x, y, w: cw, h: ch } = sourceMeta.cropRect;
+          shotChain.push(`crop=${Math.round(cw)}:${Math.round(ch)}:${Math.round(x)}:${Math.round(y)}`);
+        }
+        shotChain.push(`scale=${innerW}:${innerH}:force_original_aspect_ratio=decrease`);
+        shotChain.push(`pad=${width}:${height}:(ow-iw)/2:${padY}:color=${padColor}`);
+        shotChain.push(`fps=${fps}`);
+        shotChain.push(`setsar=1`);
+        shotChain.push(`format=yuv420p`);
 
-      if (settings.applyColorGrade) {
-        const node = edl.colorNodes.find((n) => n.id === shot.colorNodeId);
-        const colorChain = buildColorFilterChain(node);
-        if (colorChain) shotChain.push(colorChain);
+        if (settings.applyColorGrade) {
+          const node = edl.colorNodes.find((n) => n.id === shot.colorNodeId);
+          const colorChain = buildColorFilterChain(node);
+          if (colorChain) shotChain.push(colorChain);
+        }
+
+        filterParts.push(`[${i}:v]${shotChain.join(',')}[v${i}]`);
+        concatLabels.push(`[v${i}]`);
+      } else {
+        args.push('-loop', '1', '-t', duration.toFixed(3), '-i', localPath);
+
+        const zStart = Math.max(1.0, Math.min(1.35, shot.camera.zoomStart));
+        const zEnd = Math.max(1.0, Math.min(1.35, shot.camera.zoomEnd));
+        const zDelta = zEnd - zStart;
+        const zExpr = `${zStart.toFixed(3)}+(${zDelta.toFixed(3)})*(on/${frames})`;
+
+        const shotChain: string[] = [
+          `scale=${width}:${height}:force_original_aspect_ratio=increase`,
+          `crop=${width}:${height}`,
+          `zoompan=z='${zExpr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${width}x${height}:fps=${fps}`,
+          `setsar=1`,
+          `format=yuv420p`,
+        ];
+
+        if (settings.applyColorGrade) {
+          const node = edl.colorNodes.find((n) => n.id === shot.colorNodeId);
+          const colorChain = buildColorFilterChain(node);
+          if (colorChain) shotChain.push(colorChain);
+        }
+
+        if (i === 0 && shot.transitionIn === 'dip-to-black') {
+          shotChain.push(`fade=t=in:st=0:d=${Math.min(0.8, shot.transitionDurationSec).toFixed(2)}`);
+        }
+        if (i === edl.shots.length - 1) {
+          const fadeStart = Math.max(0, duration - 0.65).toFixed(2);
+          shotChain.push(`fade=t=out:st=${fadeStart}:d=0.65`);
+        }
+
+        filterParts.push(`[${i}:v]${shotChain.join(',')}[v${i}]`);
+        concatLabels.push(`[v${i}]`);
       }
-
-      // Gentle dip-to-black or fade-in on opening/closing shots
-      if (i === 0 && shot.transitionIn === 'dip-to-black') {
-        shotChain.push(`fade=t=in:st=0:d=${Math.min(0.8, shot.transitionDurationSec).toFixed(2)}`);
-      }
-      if (i === edl.shots.length - 1) {
-        const fadeStart = Math.max(0, duration - 0.65).toFixed(2);
-        shotChain.push(`fade=t=out:st=${fadeStart}:d=0.65`);
-      }
-
-      filterParts.push(`[${i}:v]${shotChain.join(',')}[v${i}]`);
-      concatLabels.push(`[v${i}]`);
     }
 
     filterParts.push(`${concatLabels.join('')}concat=n=${edl.shots.length}:v=1:a=0[vbase]`);
@@ -294,10 +346,23 @@ async function runRealFfmpegJob(job: InternalJob, payload: StartExportPayload): 
       filterParts.push(`${currentVideoLabel}null[vout]`);
     }
 
-    // 3. Optional stereo silent AAC bed (ready for audio stem muxing in prod)
-    const totalDuration = edl.shots.reduce((sum, s) => sum + Math.max(0.5, Math.min(12, s.durationSec)), 0);
+    // 3. Real voice audio cleanup (when source clip has audio) or silent stereo bed
+    const totalDuration = edl.shots.reduce((sum, s) => sum + Math.max(0.5, Math.min(30, s.durationSec)), 0);
     const audioInputIdx = edl.shots.length + validOverlays.length;
-    if (settings.includeAudio) {
+    const useRealAudio = settings.includeAudio && firstRealVideoIndex !== -1 && hasRealVideoAudio;
+
+    if (useRealAudio) {
+      appendLog(job, 'Preserving original speech audio with gentle high-pass (85Hz), denoise, and loudness leveling.');
+      // Concatenate original audio streams across shots in order so speech stays 100% continuous
+      const aLabels: string[] = [];
+      for (let i = 0; i < edl.shots.length; i++) {
+        filterParts.push(`[${i}:a]aformat=sample_rates=48000:channel_layouts=stereo[a${i}]`);
+        aLabels.push(`[a${i}]`);
+      }
+      filterParts.push(
+        `${aLabels.join('')}concat=n=${edl.shots.length}:v=0:a=1,highpass=f=85,afftdn=nf=-25,loudnorm=I=-16:TP=-1.5:LRA=11[aout]`
+      );
+    } else if (settings.includeAudio) {
       args.push('-f', 'lavfi', '-t', totalDuration.toFixed(3), '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000');
     }
 
@@ -306,7 +371,9 @@ async function runRealFfmpegJob(job: InternalJob, payload: StartExportPayload): 
 
     args.push('-filter_complex', filterComplex);
     args.push('-map', '[vout]');
-    if (settings.includeAudio) {
+    if (useRealAudio) {
+      args.push('-map', '[aout]');
+    } else if (settings.includeAudio) {
       args.push('-map', `${audioInputIdx}:a`);
     }
 
@@ -326,7 +393,7 @@ async function runRealFfmpegJob(job: InternalJob, payload: StartExportPayload): 
     );
 
     if (settings.includeAudio) {
-      args.push('-c:a', 'aac', '-b:a', '128k', '-shortest');
+      args.push('-c:a', 'aac', '-ar', '48000', '-b:a', useRealAudio ? '192k' : '128k', '-shortest');
     } else {
       args.push('-an');
     }

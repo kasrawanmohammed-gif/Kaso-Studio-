@@ -13,7 +13,7 @@ import {
   startBrowserVideoRecording,
   type BrowserRecordingHandle,
 } from '../utils/browserVideoRecorder.ts';
-import { renderMotionOverlayPng } from '../utils/canvasCompositor.ts';
+import { renderFrameToCanvas, renderMotionOverlayPng, type CropRect } from '../utils/canvasCompositor.ts';
 import { safeFetchJson } from '../utils/safeFetchJson.ts';
 import { buildFfmpegCommandPreview, resolveOutputDimensions } from '../worker/ffmpegCommand.ts';
 
@@ -28,7 +28,7 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
     mode: capabilities?.ffmpegAvailable ? 'ffmpeg-server' : 'browser-simulated',
     resolution: '1080p',
     aspectRatio: edl.aspectRatio,
-    fps: 24,
+    fps: edl.fps === 30 ? 30 : edl.fps === 25 ? 25 : 24,
     codec: 'h264',
     crf: 22,
     burnInMotion: true,
@@ -44,9 +44,111 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   const recordingHandleRef = useRef<BrowserRecordingHandle | null>(null);
+  const monitorCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const monitorImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const videoBlobUrlRef = useRef<string | null>(null);
+  const [monitorTick, setMonitorTick] = useState(0);
 
   const supportedFormat = useMemo(() => pickSupportedVideoFormat(), []);
+
+  const monitorClipUrlsById = useMemo(() => {
+    const map = new Map<string, string>();
+    assets.rawVideos.forEach((v) => map.set(v.id, v.thumbnailUrl || v.url));
+    return map;
+  }, [assets.rawVideos]);
+
+  const monitorCropRectsById = useMemo(() => {
+    const map = new Map<string, CropRect>();
+    assets.rawVideos.forEach((v) => {
+      if (v.cropRect) map.set(v.id, v.cropRect);
+    });
+    return map;
+  }, [assets.rawVideos]);
+
+  // Preload clip stills and Vazirmatn RTL fonts for the Export monitor poster frame
+  useEffect(() => {
+    let active = true;
+    monitorClipUrlsById.forEach((url) => {
+      if (!url || monitorImagesRef.current.has(url)) return;
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        if (active) setMonitorTick((t) => t + 1);
+      };
+      img.src = url;
+      monitorImagesRef.current.set(url, img);
+    });
+
+    if (typeof document !== 'undefined' && 'fonts' in document) {
+      const families = new Set<string>(['Vazirmatn', 'Plus Jakarta Sans', 'Noto Sans Arabic', 'IBM Plex Mono']);
+      edl.motionLayers.forEach((l) => {
+        if (l.fontFamily) families.add(l.fontFamily);
+      });
+      Promise.allSettled(
+        Array.from(families).flatMap((family) => [
+          document.fonts.load(`400 32px "${family}"`),
+          document.fonts.load(`700 48px "${family}"`),
+        ])
+      ).then(() => {
+        document.fonts.ready.then(() => {
+          if (active) setMonitorTick((t) => t + 1);
+        });
+      });
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [monitorClipUrlsById, edl.motionLayers]);
+
+  const outDims = resolveOutputDimensions(settings.resolution, settings.aspectRatio);
+  const isBrowserRecording = job?.status === 'running' && job.mode === 'browser-simulated';
+  const posterTime = useMemo(() => {
+    const firstWord = edl.motionLayers[0]?.words?.[0];
+    if (firstWord) return firstWord.startSec + 0.25;
+    return Math.min(1.35, Math.max(0, edl.totalDurationSec - 0.1));
+  }, [edl.motionLayers, edl.totalDurationSec]);
+
+  // Render real poster frame while idle
+  useEffect(() => {
+    if (isBrowserRecording) return;
+    const canvas = monitorCanvasRef.current;
+    if (!canvas) return;
+    const previewDims =
+      settings.aspectRatio === '9:16'
+        ? { width: 540, height: 960 }
+        : settings.aspectRatio === '1:1'
+          ? { width: 720, height: 720 }
+          : { width: 960, height: 540 };
+    if (canvas.width !== previewDims.width) canvas.width = previewDims.width;
+    if (canvas.height !== previewDims.height) canvas.height = previewDims.height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    renderFrameToCanvas(
+      ctx,
+      previewDims.width,
+      previewDims.height,
+      edl,
+      posterTime,
+      monitorImagesRef.current,
+      monitorClipUrlsById,
+      {
+        applyColorGrade: settings.applyColorGrade,
+        burnInMotion: settings.burnInMotion,
+        clipCropRectsById: monitorCropRectsById,
+      }
+    );
+  }, [
+    isBrowserRecording,
+    edl,
+    posterTime,
+    settings.aspectRatio,
+    settings.applyColorGrade,
+    settings.burnInMotion,
+    monitorClipUrlsById,
+    monitorCropRectsById,
+    monitorTick,
+  ]);
 
   const cancelActiveRecording = useCallback(() => {
     if (recordingHandleRef.current) {
@@ -164,6 +266,7 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
         assets,
         edl,
         settings,
+        targetCanvas: monitorCanvasRef.current ?? undefined,
         onLog: appendLog,
         onProgress: ({ elapsedSec, totalSec, pct, extension }) => {
           setRecordingExt(extension);
@@ -262,21 +365,40 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
 
       // Rasterize every RTL/LTR motion layer on browser canvas so HarfBuzz/Pango ligatures
       // and custom uploaded fonts render with zero shaping bugs inside the FFmpeg MP4.
+      // For word-by-word karaoke captions, rasterize one transparent overlay per spoken word.
       const motionOverlays = settings.burnInMotion
-        ? edl.motionLayers.map((layer) => ({
-            layerId: layer.id,
-            startSec: layer.startSec,
-            durationSec: layer.durationSec,
-            pngDataUrl: renderMotionOverlayPng(layer, dims.width, dims.height),
-          }))
+        ? edl.motionLayers.flatMap((layer) => {
+            if (layer.words && layer.words.length > 0) {
+              return layer.words.map((word, idx) => ({
+                layerId: `${layer.id}_w${idx}`,
+                startSec: word.startSec,
+                durationSec: Math.max(0.1, word.endSec - word.startSec),
+                pngDataUrl: renderMotionOverlayPng(layer, dims.width, dims.height, word.startSec + 0.05),
+              }));
+            }
+            return [
+              {
+                layerId: layer.id,
+                startSec: layer.startSec,
+                durationSec: layer.durationSec,
+                pngDataUrl: renderMotionOverlayPng(layer, dims.width, dims.height),
+              },
+            ];
+          })
         : [];
 
       const shotSources = edl.shots.map((shot) => {
         const clip = assets.rawVideos.find((v) => v.id === shot.clipId);
+        const isRealVideo =
+          clip && !clip.isImageProxy && Boolean(clip.url) && /\.(mp4|webm|mov)(\?|$)/i.test(clip.url || clip.name);
         return {
           shotId: shot.id,
-          url: clip?.thumbnailUrl || clip?.url || '',
+          url: isRealVideo ? clip.url : clip?.thumbnailUrl || clip?.url || '',
           label: clip?.name || `${shot.clipId}.mp4`,
+          isRealVideo: Boolean(isRealVideo),
+          sourceInSec: shot.sourceInSec,
+          hasAudio: Boolean(clip?.hasAudio),
+          cropRect: clip?.cropRect,
         };
       });
 
@@ -325,8 +447,6 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
       // Ignore
     }
   }
-
-  const outDims = resolveOutputDimensions(settings.resolution, settings.aspectRatio);
 
   return (
     <div className="max-w-[1440px] mx-auto px-6 py-7 space-y-8">
@@ -551,6 +671,31 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
                   {job.progress}% · {job.status}
                 </span>
               )}
+            </div>
+
+            <div className="bg-[#0B0D11] border border-[#232832] rounded-md overflow-hidden flex items-center justify-center p-2">
+              <div
+                className="relative w-full overflow-hidden rounded-sm bg-black"
+                style={{
+                  aspectRatio:
+                    settings.aspectRatio === '9:16'
+                      ? '9 / 16'
+                      : settings.aspectRatio === '1:1'
+                        ? '1 / 1'
+                        : '16 / 9',
+                  maxHeight: settings.aspectRatio === '9:16' ? '340px' : '280px',
+                }}
+              >
+                <canvas
+                  ref={monitorCanvasRef}
+                  className="w-full h-full object-contain block"
+                />
+                <div className="absolute top-2 left-2 px-2 py-0.5 rounded bg-black/65 text-[10px] font-mono text-[#E5E9F0] tabular-nums pointer-events-none">
+                  {isBrowserRecording
+                    ? `REC · ${job.phase.match(/\(([^)]+)\)/)?.[1] ?? ''}`
+                    : `POSTER · ${settings.aspectRatio} · ${posterTime.toFixed(2)}s`}
+                </div>
+              </div>
             </div>
 
             <div className="h-2 bg-[#0D0F13] rounded-full overflow-hidden">

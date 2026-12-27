@@ -34,12 +34,20 @@ function readLocalImageBase64(urlPath: string): { mime_type: string; data: strin
     if (match) return { mime_type: match[1], data: match[2] };
     return null;
   }
-  if (urlPath.startsWith('/src/assets/')) {
-    const full = path.resolve(process.cwd(), urlPath.slice(1));
-    if (fs.existsSync(full)) {
-      const ext = path.extname(full).toLowerCase();
-      const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
-      return { mime_type: mime, data: fs.readFileSync(full).toString('base64') };
+  const cleanPath = urlPath.split('?')[0];
+  if (cleanPath.startsWith('/src/assets/') || cleanPath.startsWith('/assets/')) {
+    const candidates = cleanPath.startsWith('/src/assets/')
+      ? [path.resolve(process.cwd(), cleanPath.slice(1))]
+      : [
+          path.resolve(process.cwd(), 'dist', cleanPath.slice(1)),
+          path.resolve(process.cwd(), 'src', cleanPath.slice(1)),
+        ];
+    for (const full of candidates) {
+      if (fs.existsSync(full)) {
+        const ext = path.extname(full).toLowerCase();
+        const mime = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+        return { mime_type: mime, data: fs.readFileSync(full).toString('base64') };
+      }
     }
   }
   return null;

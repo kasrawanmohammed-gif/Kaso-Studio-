@@ -41,6 +41,8 @@ export interface VideoAsset {
   fps: number;
   sizeBytes: number;
   notes?: string;
+  hasAudio?: boolean;
+  cropRect?: { x: number; y: number; w: number; h: number };
 }
 
 export interface FontAsset {
@@ -120,6 +122,9 @@ export interface Shot {
   camera: CameraMotion;
   directorNote: string;
   colorNodeId: string;
+  stageStyle?: 'full-bleed' | 'editorial-dark' | 'editorial-cream';
+  eyebrowLabel?: string;
+  eyebrowRtl?: string;
 }
 
 export interface MotionLayer {
@@ -144,6 +149,9 @@ export interface MotionLayer {
   enterSec: number;
   exitSec: number;
   backdropOpacity: number;
+  words?: Array<{ text: string; startSec: number; endSec: number }>;
+  captionTheme?: 'obsidian-red' | 'cream-red' | 'amber-cinema';
+  englishSubtext?: string;
 }
 
 export interface ColorGradeNode {

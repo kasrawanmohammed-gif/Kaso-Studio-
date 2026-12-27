@@ -1,4 +1,10 @@
 import type { EditDecisionList, ProjectAssets } from '../shared/types.ts';
+import clipArtisanHands from '../assets/images/clip_artisan_hands_1798398085460.jpg';
+import clipCityDusk from '../assets/images/clip_city_dusk_1798398085965.jpg';
+import clipMountainRoad from '../assets/images/clip_mountain_road_1798398085486.jpg';
+import clipRoasteryPour from '../assets/images/clip_roastery_pour_1798398085258.jpg';
+import refMoodboardEditorial from '../assets/images/ref_moodboard_editorial_1798398086260.jpg';
+import refMoodboardNoir from '../assets/images/ref_moodboard_noir_1798398086392.jpg';
 
 function generateWaveform(seed: number, length = 96): number[] {
   const peaks: number[] = [];
@@ -19,8 +25,8 @@ export const SAMPLE_PROJECT_ASSETS: ProjectAssets = {
       id: 'clip-01',
       name: '01_roastery_pour_4k.mp4',
       relativePath: 'raw_videos/01_roastery_pour_4k.mp4',
-      url: '/src/assets/images/clip_roastery_pour_1798398085258.jpg',
-      thumbnailUrl: '/src/assets/images/clip_roastery_pour_1798398085258.jpg',
+      url: clipRoasteryPour,
+      thumbnailUrl: clipRoasteryPour,
       mimeType: 'video/mp4',
       isImageProxy: true,
       durationSec: 6.4,
@@ -34,8 +40,8 @@ export const SAMPLE_PROJECT_ASSETS: ProjectAssets = {
       id: 'clip-02',
       name: '02_zagros_dawn_drone.mp4',
       relativePath: 'raw_videos/02_zagros_dawn_drone.mp4',
-      url: '/src/assets/images/clip_mountain_road_1798398085486.jpg',
-      thumbnailUrl: '/src/assets/images/clip_mountain_road_1798398085486.jpg',
+      url: clipMountainRoad,
+      thumbnailUrl: clipMountainRoad,
       mimeType: 'video/mp4',
       isImageProxy: true,
       durationSec: 8.2,
@@ -49,8 +55,8 @@ export const SAMPLE_PROJECT_ASSETS: ProjectAssets = {
       id: 'clip-03',
       name: '03_artisan_beans_sift.mp4',
       relativePath: 'raw_videos/03_artisan_beans_sift.mp4',
-      url: '/src/assets/images/clip_artisan_hands_1798398085460.jpg',
-      thumbnailUrl: '/src/assets/images/clip_artisan_hands_1798398085460.jpg',
+      url: clipArtisanHands,
+      thumbnailUrl: clipArtisanHands,
       mimeType: 'video/mp4',
       isImageProxy: true,
       durationSec: 5.6,
@@ -64,8 +70,8 @@ export const SAMPLE_PROJECT_ASSETS: ProjectAssets = {
       id: 'clip-04',
       name: '04_citadel_bluehour.mp4',
       relativePath: 'raw_videos/04_citadel_bluehour.mp4',
-      url: '/src/assets/images/clip_city_dusk_1798398085965.jpg',
-      thumbnailUrl: '/src/assets/images/clip_city_dusk_1798398085965.jpg',
+      url: clipCityDusk,
+      thumbnailUrl: clipCityDusk,
       mimeType: 'video/mp4',
       isImageProxy: true,
       durationSec: 7.0,
@@ -113,7 +119,7 @@ export const SAMPLE_PROJECT_ASSETS: ProjectAssets = {
       id: 'ref-01',
       name: 'ref_01_tungsten_noir.jpg',
       relativePath: 'references/ref_01_tungsten_noir.jpg',
-      url: '/src/assets/images/ref_moodboard_noir_1798398086392.jpg',
+      url: refMoodboardNoir,
       mimeType: 'image/jpeg',
       width: 1200,
       height: 900,
@@ -126,7 +132,7 @@ export const SAMPLE_PROJECT_ASSETS: ProjectAssets = {
       id: 'ref-02',
       name: 'ref_02_limestone_editorial.jpg',
       relativePath: 'references/ref_02_limestone_editorial.jpg',
-      url: '/src/assets/images/ref_moodboard_editorial_1798398086260.jpg',
+      url: refMoodboardEditorial,
       mimeType: 'image/jpeg',
       width: 1200,
       height: 900,

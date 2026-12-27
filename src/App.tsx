@@ -4,6 +4,7 @@ import { DirectorView } from './components/DirectorView.tsx';
 import { ExportView } from './components/ExportView.tsx';
 import { Header } from './components/Header.tsx';
 import { TimelineStudioView } from './components/TimelineStudioView.tsx';
+import { FAMILY_VIDEO_ASSETS, FAMILY_VIDEO_EDL } from './data/familyVideoProject.ts';
 import { SAMPLE_EDL, SAMPLE_PROJECT_ASSETS } from './data/sampleProject.ts';
 import type {
   EditDecisionList,
@@ -16,8 +17,8 @@ import { safeFetchJson } from './utils/safeFetchJson.ts';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('timeline');
-  const [assets, setAssets] = useState<ProjectAssets>(SAMPLE_PROJECT_ASSETS);
-  const [edl, setEdl] = useState<EditDecisionList>(SAMPLE_EDL);
+  const [assets, setAssets] = useState<ProjectAssets>(FAMILY_VIDEO_ASSETS);
+  const [edl, setEdl] = useState<EditDecisionList>(FAMILY_VIDEO_EDL);
   const [capabilities, setCapabilities] = useState<SystemCapabilities | null>(null);
 
   useEffect(() => {
@@ -37,8 +38,13 @@ export default function App() {
   }, []);
 
   function handleResetSample() {
-    setAssets(SAMPLE_PROJECT_ASSETS);
-    setEdl(SAMPLE_EDL);
+    if (assets.projectName === FAMILY_VIDEO_ASSETS.projectName) {
+      setAssets(SAMPLE_PROJECT_ASSETS);
+      setEdl(SAMPLE_EDL);
+    } else {
+      setAssets(FAMILY_VIDEO_ASSETS);
+      setEdl(FAMILY_VIDEO_EDL);
+    }
   }
 
   return (

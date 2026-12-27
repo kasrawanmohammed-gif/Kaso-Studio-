@@ -77,31 +77,56 @@ export function buildFfmpegCommandPreview(
   const filterChains: string[] = [];
   const concatInputs: string[] = [];
 
+  const isRealVideoClip = (options?.inputFiles ?? []).some((f) => /\.(mp4|webm|mov)$/i.test(f) && f.includes('VID_'));
+
   edl.shots.forEach((shot, i) => {
     const file = options?.inputFiles?.[i] ?? `raw_videos/${shot.clipId}.mp4`;
     const frames = Math.max(1, Math.round(shot.durationSec * fps));
-    inputArgs.push(`-loop 1 -t ${shot.durationSec.toFixed(2)} -i "${file}"`);
+    const isEditorial = shot.stageStyle === 'editorial-dark' || shot.stageStyle === 'editorial-cream';
 
-    const zStart = clamp(shot.camera.zoomStart, 1, 1.35);
-    const zEnd = clamp(shot.camera.zoomEnd, 1, 1.35);
-    const zDelta = zEnd - zStart;
-    const zExpr = `${zStart.toFixed(3)}+(${zDelta.toFixed(3)})*(on/${frames})`;
+    if (isRealVideoClip) {
+      inputArgs.push(`-ss ${shot.sourceInSec.toFixed(2)} -t ${shot.durationSec.toFixed(2)} -i "${file}"`);
+      const padColor = shot.stageStyle === 'editorial-cream' ? '0xF4F0E8' : '0x070708';
+      const innerW = isEditorial ? Math.round((width * 0.87) / 2) * 2 : width;
+      const innerH = isEditorial ? Math.round((height * 0.575) / 2) * 2 : height;
+      const baseChain = [
+        `crop=464:592:2:130`,
+        `scale=${innerW}:${innerH}:force_original_aspect_ratio=decrease`,
+        `pad=${width}:${height}:(ow-iw)/2:${isEditorial ? Math.round(height * 0.145) : '(oh-ih)/2'}:color=${padColor}`,
+        `fps=${fps}`,
+        `setsar=1`,
+        `format=yuv420p`,
+      ];
+      if (settings.applyColorGrade) {
+        const node = edl.colorNodes.find((n) => n.id === shot.colorNodeId);
+        const colorChain = buildColorFilterChain(node);
+        if (colorChain) baseChain.push(colorChain);
+      }
+      filterChains.push(`[${i}:v]${baseChain.join(',')}[v${i}]`);
+    } else {
+      inputArgs.push(`-loop 1 -t ${shot.durationSec.toFixed(2)} -i "${file}"`);
 
-    const baseChain = [
-      `scale=${width * 2}:${height * 2}:force_original_aspect_ratio=increase`,
-      `crop=${width * 2}:${height * 2}`,
-      `zoompan=z='${zExpr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${width}x${height}:fps=${fps}`,
-      `setsar=1`,
-      `format=yuv420p`,
-    ];
+      const zStart = clamp(shot.camera.zoomStart, 1, 1.35);
+      const zEnd = clamp(shot.camera.zoomEnd, 1, 1.35);
+      const zDelta = zEnd - zStart;
+      const zExpr = `${zStart.toFixed(3)}+(${zDelta.toFixed(3)})*(on/${frames})`;
 
-    if (settings.applyColorGrade) {
-      const node = edl.colorNodes.find((n) => n.id === shot.colorNodeId);
-      const colorChain = buildColorFilterChain(node);
-      if (colorChain) baseChain.push(colorChain);
+      const baseChain = [
+        `scale=${width * 2}:${height * 2}:force_original_aspect_ratio=increase`,
+        `crop=${width * 2}:${height * 2}`,
+        `zoompan=z='${zExpr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${width}x${height}:fps=${fps}`,
+        `setsar=1`,
+        `format=yuv420p`,
+      ];
+
+      if (settings.applyColorGrade) {
+        const node = edl.colorNodes.find((n) => n.id === shot.colorNodeId);
+        const colorChain = buildColorFilterChain(node);
+        if (colorChain) baseChain.push(colorChain);
+      }
+
+      filterChains.push(`[${i}:v]${baseChain.join(',')}[v${i}]`);
     }
-
-    filterChains.push(`[${i}:v]${baseChain.join(',')}[v${i}]`);
     concatInputs.push(`[v${i}]`);
   });
 
@@ -126,12 +151,16 @@ export function buildFfmpegCommandPreview(
     lastVideoLabel = '[vout]';
   }
 
-  if (settings.includeAudio) {
+  if (settings.includeAudio && !isRealVideoClip) {
     inputArgs.push(`-f lavfi -t ${edl.totalDurationSec.toFixed(2)} -i "anullsrc=channel_layout=stereo:sample_rate=48000"`);
   }
 
   const codecArg = settings.codec === 'h265' ? 'libx265 -tag:v hvc1' : 'libx264 -profile:v high -level 4.1';
-  const audioArgs = settings.includeAudio ? `-c:a aac -b:a 192k -shortest` : `-an`;
+  const audioArgs = settings.includeAudio
+    ? isRealVideoClip
+      ? `-af "highpass=f=85,afftdn=nf=-25,loudnorm=I=-16:TP=-1.5:LRA=11" -c:a aac -b:a 192k -shortest`
+      : `-c:a aac -b:a 192k -shortest`
+    : `-an`;
   const filterComplex = filterChains.join('; \\\n  ');
 
   const command = [
@@ -139,7 +168,11 @@ export function buildFfmpegCommandPreview(
     ...inputArgs,
     `-filter_complex "${filterChains.join(';')}"`,
     `-map "[vout]"`,
-    settings.includeAudio ? `-map ${edl.shots.length + (settings.burnInMotion ? (options?.overlayCount ?? edl.motionLayers.length) : 0)}:a` : '',
+    settings.includeAudio
+      ? isRealVideoClip
+        ? `-map 0:a`
+        : `-map ${edl.shots.length + (settings.burnInMotion ? (options?.overlayCount ?? edl.motionLayers.length) : 0)}:a`
+      : '',
     `-c:v ${codecArg} -preset medium -crf ${settings.crf} -pix_fmt yuv420p -movflags +faststart`,
     audioArgs,
     `"${outputFile}"`,

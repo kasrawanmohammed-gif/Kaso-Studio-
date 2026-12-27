@@ -8,6 +8,8 @@ import {
   Sparkles,
   Square,
   Trash2,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
@@ -21,7 +23,7 @@ import type {
   TransitionType,
 } from '../shared/types.ts';
 import { detectTextDirection, formatTimecode } from '../data/sampleProject.ts';
-import { getActiveShotAtTime, renderFrameToCanvas } from '../utils/canvasCompositor.ts';
+import { getActiveShotAtTime, renderFrameToCanvas, type CropRect } from '../utils/canvasCompositor.ts';
 import { safeFetchJson } from '../utils/safeFetchJson.ts';
 
 interface TimelineStudioViewProps {
@@ -51,24 +53,27 @@ const LUT_PRESETS: Record<ColorGradeNode['lutPreset'], Partial<ColorGradeNode>> 
 export function TimelineStudioView({ assets, edl, onEdlChange }: TimelineStudioViewProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const videoCacheRef = useRef<Map<string, HTMLVideoElement>>(new Map());
   const timelineRef = useRef<HTMLDivElement>(null);
   const isScrubbingRef = useRef(false);
   const wasPlayingBeforeScrubRef = useRef(false);
 
-  const [currentTime, setCurrentTime] = useState(1.2);
+  const [currentTime, setCurrentTime] = useState(0.35);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
   const [playbackSpeed, setPlaybackSpeed] = useState<PlaybackSpeed>(1);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [showSafeGuides, setShowSafeGuides] = useState(false);
   const [selectedShotId, setSelectedShotId] = useState<string>(edl.shots[0]?.id ?? '');
   const [selectedLayerId, setSelectedLayerId] = useState<string>(edl.motionLayers[0]?.id ?? '');
-  const [inspectorTab, setInspectorTab] = useState<'scene' | 'motion' | 'color'>('scene');
+  const [inspectorTab, setInspectorTab] = useState<'scene' | 'motion' | 'color'>('motion');
 
   const [nodePrompt, setNodePrompt] = useState('');
   const [rerunning, setRerunning] = useState(false);
   const [rerunMessage, setRerunMessage] = useState<string | null>(null);
   const [rerunError, setRerunError] = useState<string | null>(null);
   const [imagesReadyTick, setImagesReadyTick] = useState(0);
+  const [fontsReadyTick, setFontsReadyTick] = useState(0);
 
   const playbackSpeedRef = useRef(playbackSpeed);
   const totalDurationRef = useRef(edl.totalDurationSec);
@@ -85,27 +90,117 @@ export function TimelineStudioView({ assets, edl, onEdlChange }: TimelineStudioV
 
   const clipUrlsById = useMemo(() => {
     const map = new Map<string, string>();
-    assets.rawVideos.forEach((v) => map.set(v.id, v.thumbnailUrl || v.url));
+    assets.rawVideos.forEach((v) => {
+      const isRealVideo = !v.isImageProxy && Boolean(v.url) && /\.(mp4|webm|mov)(\?|$)/i.test(v.url || v.name);
+      map.set(v.id, isRealVideo ? v.url : v.thumbnailUrl || v.url);
+    });
     return map;
   }, [assets.rawVideos]);
 
-  // Preload clip images into HTMLImageElement cache
+  const clipCropRectsById = useMemo(() => {
+    const map = new Map<string, CropRect>();
+    assets.rawVideos.forEach((v) => {
+      if (v.cropRect) map.set(v.id, v.cropRect);
+    });
+    return map;
+  }, [assets.rawVideos]);
+
+  const hasRealVideo = useMemo(
+    () =>
+      assets.rawVideos.some(
+        (v) => !v.isImageProxy && Boolean(v.url) && /\.(mp4|webm|mov)(\?|$)/i.test(v.url || v.name)
+      ),
+    [assets.rawVideos]
+  );
+
+  // Preload clip images and real HTMLVideoElement sources
   useEffect(() => {
     let active = true;
-    clipUrlsById.forEach((url) => {
-      if (!url || imageCacheRef.current.has(url)) return;
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
-      img.onload = () => {
-        if (active) setImagesReadyTick((t) => t + 1);
-      };
-      img.src = url;
-      imageCacheRef.current.set(url, img);
+    assets.rawVideos.forEach((clip) => {
+      const isRealVideo =
+        !clip.isImageProxy && Boolean(clip.url) && /\.(mp4|webm|mov)(\?|$)/i.test(clip.url || clip.name);
+      if (isRealVideo) {
+        if (!videoCacheRef.current.has(clip.url)) {
+          const video = document.createElement('video');
+          video.crossOrigin = 'anonymous';
+          video.playsInline = true;
+          video.preload = 'auto';
+          video.muted = isMuted;
+          video.src = clip.url;
+          video.onloadeddata = () => {
+            if (active) setImagesReadyTick((t) => t + 1);
+          };
+          video.onseeked = () => {
+            if (active) setImagesReadyTick((t) => t + 1);
+          };
+          videoCacheRef.current.set(clip.url, video);
+        }
+      } else {
+        const url = clip.thumbnailUrl || clip.url;
+        if (!url || imageCacheRef.current.has(url)) return;
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => {
+          if (active) setImagesReadyTick((t) => t + 1);
+        };
+        img.src = url;
+        imageCacheRef.current.set(url, img);
+      }
     });
     return () => {
       active = false;
     };
-  }, [clipUrlsById]);
+  }, [assets.rawVideos]);
+
+  // Keep video audio mute and playbackRate synced
+  useEffect(() => {
+    videoCacheRef.current.forEach((video) => {
+      video.muted = isMuted;
+      video.playbackRate = playbackSpeed;
+    });
+  }, [isMuted, playbackSpeed]);
+
+  // Pause and clean up video elements on unmount
+  useEffect(() => {
+    const cache = videoCacheRef.current;
+    return () => {
+      cache.forEach((v) => {
+        try {
+          v.pause();
+        } catch {
+          // ignore
+        }
+      });
+    };
+  }, []);
+
+  // Preload Vazirmatn RTL and project typography so frame 0 renders crisp Kurdish/Arabic shaping
+  useEffect(() => {
+    if (typeof document === 'undefined' || !('fonts' in document)) return;
+    let active = true;
+    const families = new Set<string>([
+      'Vazirmatn',
+      'Plus Jakarta Sans',
+      'Noto Sans Arabic',
+      'IBM Plex Mono',
+    ]);
+    edl.motionLayers.forEach((layer) => {
+      if (layer.fontFamily) families.add(layer.fontFamily);
+    });
+    Promise.allSettled(
+      Array.from(families).flatMap((family) => [
+        document.fonts.load(`400 32px "${family}"`),
+        document.fonts.load(`700 48px "${family}"`),
+      ])
+    ).then(() => {
+      document.fonts.ready.then(() => {
+        if (active) setFontsReadyTick((t) => t + 1);
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [edl.motionLayers]);
 
   // Keep valid selection when EDL changes
   useEffect(() => {
@@ -133,29 +228,89 @@ export function TimelineStudioView({ assets, edl, onEdlChange }: TimelineStudioV
     }
   }, [currentTime, edl, isPlaying, isScrubbing, selectedShotId, selectedLayerId]);
 
-  // Synchronized playback loop via requestAnimationFrame with delta time and speed multiplier
+  // Synchronized playback loop via requestAnimationFrame (locked to real video clock when available)
   useEffect(() => {
-    if (!isPlaying) return;
+    const activeShot = getActiveShotAtTime(edl, currentTime);
+    const activeUrl = activeShot ? clipUrlsById.get(activeShot.clipId) : undefined;
+    const activeVideo = activeUrl ? videoCacheRef.current.get(activeUrl) : undefined;
+
+    if (!isPlaying) {
+      videoCacheRef.current.forEach((v) => {
+        if (!v.paused) v.pause();
+      });
+      return;
+    }
+
+    if (activeVideo) {
+      activeVideo.muted = isMuted;
+      activeVideo.playbackRate = playbackSpeedRef.current;
+      if (Math.abs(activeVideo.currentTime - currentTime) > 0.12) {
+        try {
+          activeVideo.currentTime = currentTime;
+        } catch {
+          // ignore seek errors before metadata loads
+        }
+      }
+      void activeVideo.play().catch(() => {});
+    }
+
     let rafId = 0;
     let last = performance.now();
     const tick = (now: number) => {
-      // Clamp dt to protect against tab-switch jumps
       const rawDt = (now - last) / 1000;
       const dt = Math.min(0.1, Math.max(0, rawDt));
       last = now;
-      setCurrentTime((prev) => {
-        const next = prev + dt * playbackSpeedRef.current;
-        return next >= totalDurationRef.current ? 0 : next;
-      });
+
+      if (activeVideo && !activeVideo.paused && activeVideo.readyState >= 2) {
+        if (activeVideo.ended || activeVideo.currentTime >= totalDurationRef.current - 0.03) {
+          activeVideo.currentTime = 0;
+          setCurrentTime(0);
+          void activeVideo.play().catch(() => {});
+        } else {
+          setCurrentTime(activeVideo.currentTime);
+        }
+      } else {
+        setCurrentTime((prev) => {
+          const next = prev + dt * playbackSpeedRef.current;
+          return next >= totalDurationRef.current ? 0 : next;
+        });
+      }
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isPlaying, hasRealVideo]);
+
+  // Seek underlying video element accurately when paused/scrubbing/stepping frames
+  useEffect(() => {
+    if (isPlaying) return;
+    const activeShot = getActiveShotAtTime(edl, currentTime);
+    const activeUrl = activeShot ? clipUrlsById.get(activeShot.clipId) : undefined;
+    const activeVideo = activeUrl ? videoCacheRef.current.get(activeUrl) : undefined;
+    if (activeVideo && activeVideo.readyState >= 1) {
+      const target = Math.max(0, Math.min(activeVideo.duration || edl.totalDurationSec, currentTime));
+      if (Math.abs(activeVideo.currentTime - target) > 0.025) {
+        try {
+          activeVideo.currentTime = target;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, [currentTime, isPlaying, edl, clipUrlsById]);
 
   const handleStopReset = useCallback(() => {
     setIsPlaying(false);
     setCurrentTime(0);
+    videoCacheRef.current.forEach((v) => {
+      try {
+        v.pause();
+        v.currentTime = 0;
+      } catch {
+        // ignore
+      }
+    });
     if (edl.shots[0]) setSelectedShotId(edl.shots[0].id);
   }, [edl.shots]);
 
@@ -213,9 +368,13 @@ export function TimelineStudioView({ assets, edl, onEdlChange }: TimelineStudioV
       currentTime,
       imageCacheRef.current,
       clipUrlsById,
-      { showSafeGuides }
+      {
+        showSafeGuides,
+        videoCache: videoCacheRef.current,
+        clipCropRectsById,
+      }
     );
-  }, [canvasDims, edl, currentTime, clipUrlsById, showSafeGuides, imagesReadyTick]);
+  }, [canvasDims, edl, currentTime, clipUrlsById, clipCropRectsById, showSafeGuides, imagesReadyTick, fontsReadyTick]);
 
   const selectedShot =
     edl.shots.find((s) => s.id === selectedShotId) ?? getActiveShotAtTime(edl, currentTime) ?? edl.shots[0];
@@ -514,8 +673,23 @@ export function TimelineStudioView({ assets, edl, onEdlChange }: TimelineStudioV
               </button>
             </div>
 
-            {/* Speed selector */}
+            {/* Speed & Audio Mute selector */}
             <div className="flex items-center gap-2 shrink-0">
+              {hasRealVideo && (
+                <button
+                  type="button"
+                  onClick={() => setIsMuted((m) => !m)}
+                  aria-label={isMuted ? 'Unmute original voice' : 'Mute original voice'}
+                  title={isMuted ? 'Unmute original speech audio' : 'Mute original speech audio'}
+                  className={`inline-flex items-center justify-center w-8 h-8 rounded border transition-colors cursor-pointer ${
+                    isMuted
+                      ? 'bg-[#1A1D24] border-[#2C3340] text-[#7C8698]'
+                      : 'bg-[#E5A43B]/15 border-[#E5A43B]/45 text-[#E5A43B]'
+                  }`}
+                >
+                  {isMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                </button>
+              )}
               <div
                 role="group"
                 aria-label="Playback speed"
@@ -700,6 +874,23 @@ export function TimelineStudioView({ assets, edl, onEdlChange }: TimelineStudioV
                 />
 
                 <div className="space-y-1.5 pt-2 border-t border-[#232832]">
+                  <label className="text-[11px] text-[#8C96A6]">Frame Stage Style</label>
+                  <select
+                    value={selectedShot.stageStyle ?? 'full-bleed'}
+                    onChange={(e) =>
+                      updateShot(selectedShot.id, {
+                        stageStyle: e.target.value as 'full-bleed' | 'editorial-dark' | 'editorial-cream',
+                      })
+                    }
+                    className="w-full px-2.5 py-1.5 text-xs bg-[#0E1115] border border-[#282E3A] rounded text-[#F0F2F5] focus:outline-none focus:border-[#E5A43B]"
+                  >
+                    <option value="editorial-dark">Editorial Obsidian (Dark Ref)</option>
+                    <option value="editorial-cream">Editorial Cream (Light Ref)</option>
+                    <option value="full-bleed">Full-Bleed Cinema</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1.5 pt-2 border-t border-[#232832]">
                   <label className="text-[11px] text-[#8C96A6]">Assigned Color Node</label>
                   <select
                     value={selectedShot.colorNodeId}
@@ -787,21 +978,114 @@ export function TimelineStudioView({ assets, edl, onEdlChange }: TimelineStudioV
                         type="text"
                         dir={selectedLayer.direction === 'auto' ? detectTextDirection(selectedLayer.text) : selectedLayer.direction}
                         value={selectedLayer.text}
-                        onChange={(e) => updateMotionLayer(selectedLayer.id, { text: e.target.value })}
+                        onChange={(e) => {
+                          const nextText = e.target.value;
+                          if (selectedLayer.words && selectedLayer.words.length > 0) {
+                            const tokens = nextText.trim().split(/\s+/).filter(Boolean);
+                            const span = Math.max(0.4, selectedLayer.durationSec - 0.15);
+                            const perWord = span / Math.max(1, tokens.length);
+                            const nextWords = tokens.map((tok, i) => ({
+                              text: tok,
+                              startSec: Number((selectedLayer.startSec + i * perWord).toFixed(2)),
+                              endSec: Number((selectedLayer.startSec + (i + 1) * perWord).toFixed(2)),
+                            }));
+                            updateMotionLayer(selectedLayer.id, { text: nextText, words: nextWords });
+                          } else {
+                            updateMotionLayer(selectedLayer.id, { text: nextText });
+                          }
+                        }}
                         className="w-full px-3 py-2 text-sm bg-[#0E1115] border border-[#282E3A] rounded text-[#F0F2F5] font-rtl focus:outline-none focus:border-[#E5A43B]"
                       />
                     </div>
 
                     <div className="space-y-1.5">
-                      <label className="text-[11px] text-[#8C96A6]">Subtext / Callout</label>
+                      <label className="text-[11px] text-[#8C96A6]">English Cue / Subtext</label>
                       <input
                         type="text"
                         dir="auto"
-                        value={selectedLayer.subtext ?? ''}
-                        onChange={(e) => updateMotionLayer(selectedLayer.id, { subtext: e.target.value })}
+                        value={selectedLayer.englishSubtext ?? selectedLayer.subtext ?? ''}
+                        onChange={(e) =>
+                          updateMotionLayer(selectedLayer.id, {
+                            subtext: e.target.value,
+                            englishSubtext: e.target.value,
+                          })
+                        }
                         className="w-full px-2.5 py-1.5 text-xs bg-[#0E1115] border border-[#282E3A] rounded text-[#F0F2F5] focus:outline-none focus:border-[#E5A43B]"
                       />
                     </div>
+
+                    {selectedLayer.words && selectedLayer.words.length > 0 && (
+                      <div className="space-y-1.5 pt-2 border-t border-[#232832]">
+                        <div className="flex items-center justify-between">
+                          <label className="text-[11px] font-medium text-[#C2C9D6]">
+                            Word-by-Word Karaoke Timings
+                          </label>
+                          <span className="text-[10px] font-mono text-[#7C8698]">Click word to seek</span>
+                        </div>
+                        <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                          {selectedLayer.words.map((word, idx) => {
+                            const isActiveWord =
+                              currentTime >= word.startSec && currentTime < word.endSec;
+                            return (
+                              <div
+                                key={`${selectedLayer.id}-w-${idx}`}
+                                className={`flex items-center gap-1.5 p-1.5 rounded border ${
+                                  isActiveWord
+                                    ? 'border-[#F21B23]/60 bg-[#F21B23]/10'
+                                    : 'border-[#232832] bg-[#0E1115]'
+                                }`}
+                              >
+                                <input
+                                  type="text"
+                                  dir="rtl"
+                                  value={word.text}
+                                  onFocus={() => {
+                                    setIsPlaying(false);
+                                    setCurrentTime(word.startSec + 0.05);
+                                  }}
+                                  onChange={(e) => {
+                                    const nextWords = selectedLayer.words!.map((w, i) =>
+                                      i === idx ? { ...w, text: e.target.value } : w
+                                    );
+                                    updateMotionLayer(selectedLayer.id, {
+                                      words: nextWords,
+                                      text: nextWords.map((w) => w.text).join(' '),
+                                    });
+                                  }}
+                                  className="flex-1 min-w-0 px-2 py-1 text-xs bg-transparent text-[#F0F2F5] font-rtl focus:outline-none"
+                                />
+                                <input
+                                  type="number"
+                                  step={0.05}
+                                  value={word.startSec}
+                                  onChange={(e) => {
+                                    const val = Math.max(0, Number(e.target.value) || 0);
+                                    const nextWords = selectedLayer.words!.map((w, i) =>
+                                      i === idx ? { ...w, startSec: Number(val.toFixed(2)) } : w
+                                    );
+                                    updateMotionLayer(selectedLayer.id, { words: nextWords });
+                                  }}
+                                  className="w-14 px-1 py-0.5 text-[10px] font-mono tabular-nums bg-[#15181E] border border-[#282E3A] rounded text-[#C2C9D6] text-right"
+                                />
+                                <input
+                                  type="number"
+                                  step={0.05}
+                                  value={word.endSec}
+                                  onChange={(e) => {
+                                    const val = Math.max(word.startSec + 0.05, Number(e.target.value) || 0);
+                                    const nextWords = selectedLayer.words!.map((w, i) =>
+                                      i === idx ? { ...w, endSec: Number(val.toFixed(2)) } : w
+                                    );
+                                    updateMotionLayer(selectedLayer.id, { words: nextWords });
+                                  }}
+                                  className="w-14 px-1 py-0.5 text-[10px] font-mono tabular-nums bg-[#15181E] border border-[#282E3A] rounded text-[#C2C9D6] text-right"
+                                />
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
 
                     <div className="grid grid-cols-2 gap-3">
                       <div className="space-y-1.5">
