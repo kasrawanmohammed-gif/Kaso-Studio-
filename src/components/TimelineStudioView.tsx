@@ -22,6 +22,7 @@ import type {
 } from '../shared/types.ts';
 import { detectTextDirection, formatTimecode } from '../data/sampleProject.ts';
 import { getActiveShotAtTime, renderFrameToCanvas } from '../utils/canvasCompositor.ts';
+import { safeFetchJson } from '../utils/safeFetchJson.ts';
 
 interface TimelineStudioViewProps {
   assets: ProjectAssets;
@@ -297,7 +298,13 @@ export function TimelineStudioView({ assets, edl, onEdlChange }: TimelineStudioV
     setRerunMessage(null);
     setRerunError(null);
     try {
-      const response = await fetch('/api/director/rerun-node', {
+      const result = await safeFetchJson<{
+        shot?: Partial<EditDecisionList['shots'][number]>;
+        colorNode?: Partial<ColorGradeNode>;
+        motionLayer?: Partial<MotionLayer>;
+        explanation?: string;
+        error?: string;
+      }>('/api/director/rerun-node', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -314,10 +321,14 @@ export function TimelineStudioView({ assets, edl, onEdlChange }: TimelineStudioV
           })),
         }),
       });
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || 'Node re-run failed.');
+      if (!result.ok || !result.data) {
+        throw new Error(
+          result.isJson
+            ? result.error || 'Node re-run failed.'
+            : 'Node AI re-run API is unavailable on this static host. Tweak the sliders below directly.'
+        );
       }
+      const data = result.data;
 
       const nextShots = edl.shots.map((s) =>
         s.id === selectedShot.id && data.shot ? { ...s, ...data.shot } : s

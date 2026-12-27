@@ -12,6 +12,8 @@ import type {
   WorkspaceTab,
 } from './shared/types.ts';
 
+import { safeFetchJson } from './utils/safeFetchJson.ts';
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('timeline');
   const [assets, setAssets] = useState<ProjectAssets>(SAMPLE_PROJECT_ASSETS);
@@ -20,13 +22,14 @@ export default function App() {
 
   useEffect(() => {
     let mounted = true;
-    fetch('/api/system/capabilities')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data: SystemCapabilities | null) => {
-        if (mounted && data) setCapabilities(data);
+    safeFetchJson<SystemCapabilities>('/api/system/capabilities')
+      .then((result) => {
+        if (mounted && result.ok && result.data) {
+          setCapabilities(result.data);
+        }
       })
       .catch(() => {
-        // Leave capabilities null if server probe unavailable
+        // Leave capabilities null on static/offline hosting
       });
     return () => {
       mounted = false;

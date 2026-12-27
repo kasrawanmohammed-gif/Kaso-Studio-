@@ -1,5 +1,5 @@
 import { Check, Copy, Download, Film, Terminal } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   EditDecisionList,
   ExportJobStatus,
@@ -9,7 +9,69 @@ import type {
 } from '../shared/types.ts';
 import { formatBytes } from '../data/sampleProject.ts';
 import { renderMotionOverlayPng } from '../utils/canvasCompositor.ts';
+import { safeFetchJson } from '../utils/safeFetchJson.ts';
 import { buildFfmpegCommandPreview, resolveOutputDimensions } from '../worker/ffmpegCommand.ts';
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildStandalonePreviewHtml(
+  edl: EditDecisionList,
+  settings: ExportSettings,
+  command: string
+): string {
+  const dims = resolveOutputDimensions(settings.resolution, settings.aspectRatio);
+  const shotRows = edl.shots
+    .map(
+      (s) =>
+        `<tr><td>${s.index + 1}</td><td>${escapeHtml(s.label)}</td><td>${s.timelineStartSec.toFixed(1)}s</td><td>${s.durationSec.toFixed(1)}s</td><td>${escapeHtml(s.transitionIn)}</td></tr>`
+    )
+    .join('');
+  const layerRows = edl.motionLayers
+    .map(
+      (l) =>
+        `<tr><td dir="${l.direction === 'rtl' ? 'rtl' : 'ltr'}">${escapeHtml(l.text)}</td><td>${l.direction.toUpperCase()}</td><td>${escapeHtml(l.fontFamily)}</td><td>${l.startSec.toFixed(1)}s – ${(l.startSec + l.durationSec).toFixed(1)}s</td></tr>`
+    )
+    .join('');
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>${escapeHtml(edl.projectTitle)} — Kadr Studio Export Preview</title>
+<style>
+  body{margin:0;padding:32px;background:#0e1013;color:#f0f2f5;font-family:system-ui,-apple-system,sans-serif;line-height:1.5}
+  .wrap{max-width:920px;margin:0 auto}
+  h1{font-size:24px;margin:0 0 6px}
+  .meta{color:#8c96a6;font-size:13px;font-family:ui-monospace,monospace;margin-bottom:24px}
+  h2{font-size:15px;margin:24px 0 8px;color:#e5a43b}
+  table{width:100%;border-collapse:collapse;background:#15181e;border:1px solid #232832;font-size:13px}
+  th,td{padding:10px 12px;border-bottom:1px solid #232832;text-align:left}
+  th{color:#8c96a6;font-weight:500}
+  pre{background:#0c0e12;border:1px solid #232832;padding:14px;border-radius:8px;overflow:auto;font-size:12px;color:#cbd5e1}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>${escapeHtml(edl.projectTitle)}</h1>
+  <div class="meta">${dims.width}x${dims.height} · ${settings.aspectRatio} · ${settings.fps}fps · ${settings.codec.toUpperCase()} · CRF ${settings.crf} · ${edl.totalDurationSec.toFixed(1)}s</div>
+  <p>${escapeHtml(edl.summary)}</p>
+  <h2>Shot Sequence (${edl.shots.length})</h2>
+  <table><thead><tr><th>#</th><th>Label</th><th>Start</th><th>Duration</th><th>Transition</th></tr></thead><tbody>${shotRows}</tbody></table>
+  <h2>Motion &amp; RTL Typography Layers (${edl.motionLayers.length})</h2>
+  <table><thead><tr><th>Text</th><th>Direction</th><th>Font</th><th>Window</th></tr></thead><tbody>${layerRows}</tbody></table>
+  <h2>FFmpeg filter_complex Command</h2>
+  <pre>${escapeHtml(command)}</pre>
+</div>
+</body>
+</html>`;
+}
 
 interface ExportViewProps {
   assets: ProjectAssets;
@@ -35,6 +97,23 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
   const [error, setError] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
+  const simTimersRef = useRef<number[]>([]);
+  const previewBlobUrlRef = useRef<string | null>(null);
+
+  const clearSimulation = useCallback(() => {
+    simTimersRef.current.forEach((id) => window.clearTimeout(id));
+    simTimersRef.current = [];
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearSimulation();
+      if (previewBlobUrlRef.current) {
+        URL.revokeObjectURL(previewBlobUrlRef.current);
+      }
+    };
+  }, [clearSimulation]);
+
   // Sync mode when capability probe arrives
   useEffect(() => {
     if (capabilities && !capabilities.ffmpegAvailable) {
@@ -44,15 +123,35 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
     }
   }, [capabilities]);
 
-  // Poll running export job
+  // Poll running server FFmpeg export job (never poll simulated client-side jobs)
   useEffect(() => {
-    if (!job || job.status === 'completed' || job.status === 'failed') return;
+    if (
+      !job ||
+      job.mode !== 'ffmpeg-server' ||
+      job.status === 'completed' ||
+      job.status === 'failed'
+    ) {
+      return;
+    }
     const interval = window.setInterval(async () => {
       try {
-        const res = await fetch(`/api/export/${job.jobId}`);
-        if (!res.ok) return;
-        const data = (await res.json()) as ExportJobStatus;
-        setJob(data);
+        const result = await safeFetchJson<ExportJobStatus>(`/api/export/${job.jobId}`);
+        if (result.ok && result.data) {
+          setJob(result.data);
+          return;
+        }
+        if (!result.isJson || result.status === 404) {
+          setJob((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: 'failed',
+                  phase: 'Server worker disconnected',
+                  error: 'Backend export status endpoint is unavailable on this host.',
+                }
+              : prev
+          );
+        }
       } catch {
         // Keep polling on transient network blip
       }
@@ -68,25 +167,133 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
     return buildFfmpegCommandPreview(edl, settings, { inputFiles });
   }, [edl, settings, assets.rawVideos]);
 
+  const runLocalSimulation = useCallback(
+    (fallbackReason?: string) => {
+      clearSimulation();
+      if (previewBlobUrlRef.current) {
+        URL.revokeObjectURL(previewBlobUrlRef.current);
+        previewBlobUrlRef.current = null;
+      }
+
+      const jobId = `sim_${Date.now().toString(36)}`;
+      const nowStamp = () => new Date().toISOString().slice(11, 19);
+      const dims = resolveOutputDimensions(settings.resolution, settings.aspectRatio);
+      const initialLogs = [
+        `[${nowStamp()}] ${
+          fallbackReason
+            ? fallbackReason
+            : 'Running client-side simulated export in memory (no backend required).'
+        }`,
+        `[${nowStamp()}] Target: ${settings.resolution} (${dims.width}x${dims.height}) · ${settings.aspectRatio} @ ${settings.fps}fps · ${settings.codec.toUpperCase()} CRF ${settings.crf}`,
+        `[${nowStamp()}] Queued ${edl.shots.length} shots, ${settings.burnInMotion ? edl.motionLayers.length : 0} motion layers, ${settings.applyColorGrade ? edl.colorNodes.length : 0} color nodes.`,
+      ];
+
+      setJob({
+        jobId,
+        status: 'running',
+        mode: 'browser-simulated',
+        progress: 6,
+        phase: 'Initializing browser simulation',
+        logs: initialLogs,
+        filterComplex: previewCmd.filterComplex,
+        durationSec: edl.totalDurationSec,
+        startedAt: new Date().toISOString(),
+      });
+
+      const htmlContent = buildStandalonePreviewHtml(edl, settings, previewCmd.command);
+      const previewBlob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
+      const previewUrl = URL.createObjectURL(previewBlob);
+      previewBlobUrlRef.current = previewUrl;
+
+      const stages: Array<{ ms: number; pct: number; phase: string; log: string }> = [
+        {
+          ms: 380,
+          pct: 22,
+          phase: 'Validating EDL & trim points',
+          log: `Verified ${edl.shots.length} contiguous shots totaling ${edl.totalDurationSec.toFixed(1)}s and ${edl.beatMarkers.length} beat markers.`,
+        },
+        {
+          ms: 860,
+          pct: 48,
+          phase: settings.burnInMotion ? 'Simulating RTL/LTR overlay pass' : 'Skipping motion overlays',
+          log: settings.burnInMotion
+            ? `Prepared ${edl.motionLayers.length} shaped motion overlays (${edl.motionLayers.filter((l) => l.direction === 'rtl').length} RTL).`
+            : 'Burn-in motion graphics unchecked; clean plate output only.',
+        },
+        {
+          ms: 1420,
+          pct: 74,
+          phase: settings.applyColorGrade ? 'Compiling color & finishing nodes' : 'Bypassing color grade',
+          log: settings.applyColorGrade
+            ? `Built eq/colorbalance/grain/vignette chain for ${edl.colorNodes.length} DaVinci-style nodes.`
+            : 'Color grade nodes bypassed.',
+        },
+        {
+          ms: 1960,
+          pct: 92,
+          phase: settings.includeAudio ? 'Simulating 48 kHz AAC audio mux' : 'Outputting video-only stream',
+          log: settings.includeAudio
+            ? `Mapped ${edl.audioMix.duckingWindows.length} audio ducking windows with faststart moov atom.`
+            : 'Audio track muted per export preset.',
+        },
+        {
+          ms: 2380,
+          pct: 100,
+          phase: 'Simulation complete (HTML preview ready)',
+          log: 'Generated standalone HTML export preview. Run locally with Node.js + FFmpeg to encode a binary .mp4.',
+        },
+      ];
+
+      stages.forEach((stage) => {
+        const timerId = window.setTimeout(() => {
+          setJob((prev) => {
+            if (!prev || prev.jobId !== jobId) return prev;
+            const nextLogs = [...prev.logs, `[${nowStamp()}] ${stage.log}`];
+            const done = stage.pct >= 100;
+            return {
+              ...prev,
+              progress: stage.pct,
+              phase: stage.phase,
+              logs: nextLogs,
+              status: done ? 'completed' : 'running',
+              outputUrl: done ? previewUrl : prev.outputUrl,
+              outputSizeBytes: done ? previewBlob.size : prev.outputSizeBytes,
+              completedAt: done ? new Date().toISOString() : undefined,
+            };
+          });
+        }, stage.ms);
+        simTimersRef.current.push(timerId);
+      });
+    },
+    [clearSimulation, edl, previewCmd.command, previewCmd.filterComplex, settings]
+  );
+
   async function handleStartExport() {
+    clearSimulation();
     setSubmitting(true);
     setError(null);
     setJob(null);
+
+    // Run Simulated Fallback directly in memory without calling any backend API route
+    if (settings.mode === 'browser-simulated') {
+      runLocalSimulation();
+      setSubmitting(false);
+      return;
+    }
 
     try {
       const dims = resolveOutputDimensions(settings.resolution, settings.aspectRatio);
 
       // Rasterize every RTL/LTR motion layer on browser canvas so HarfBuzz/Pango ligatures
       // and custom uploaded fonts render with zero shaping bugs inside the FFmpeg MP4.
-      const motionOverlays =
-        settings.burnInMotion && settings.mode === 'ffmpeg-server'
-          ? edl.motionLayers.map((layer) => ({
-              layerId: layer.id,
-              startSec: layer.startSec,
-              durationSec: layer.durationSec,
-              pngDataUrl: renderMotionOverlayPng(layer, dims.width, dims.height),
-            }))
-          : [];
+      const motionOverlays = settings.burnInMotion
+        ? edl.motionLayers.map((layer) => ({
+            layerId: layer.id,
+            startSec: layer.startSec,
+            durationSec: layer.durationSec,
+            pngDataUrl: renderMotionOverlayPng(layer, dims.width, dims.height),
+          }))
+        : [];
 
       const shotSources = edl.shots.map((shot) => {
         const clip = assets.rawVideos.find((v) => v.id === shot.clipId);
@@ -97,7 +304,7 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
         };
       });
 
-      const res = await fetch('/api/export/start', {
+      const result = await safeFetchJson<ExportJobStatus>('/api/export/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -107,13 +314,24 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
           motionOverlays,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Export request failed.');
+
+      if (!result.isJson || result.status === 404 || result.status === 501 || result.status === 503) {
+        // Static hosting (e.g. Vercel) returned HTML/plain text or no backend worker — fall back gracefully
+        runLocalSimulation(
+          `Server FFmpeg worker unavailable on this host (status ${result.status || 'offline'}). Switched to local browser simulation.`
+        );
+        return;
       }
-      setJob(data as ExportJobStatus);
+
+      if (!result.ok || !result.data) {
+        throw new Error(result.error || 'Export request failed.');
+      }
+
+      setJob(result.data);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to start export worker.');
+      // Network error or unreachable server — fall back gracefully without raw JSON parse errors
+      const message = err instanceof Error ? err.message : 'Server worker unreachable.';
+      runLocalSimulation(`Could not reach FFmpeg worker (${message}). Running local browser simulation.`);
     } finally {
       setSubmitting(false);
     }
@@ -352,16 +570,22 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
             {job?.outputUrl && job.status === 'completed' && (
               <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 bg-[#1B221D] border border-[#2D4434] rounded-md">
                 <div className="text-xs text-[#D5E6DA] tabular-nums">
-                  Master encoded successfully
+                  {job.mode === 'browser-simulated'
+                    ? 'Standalone export preview ready'
+                    : 'Master encoded successfully'}
                   {job.outputSizeBytes ? ` · ${formatBytes(job.outputSizeBytes)}` : ''}
                 </div>
                 <a
                   href={job.outputUrl}
-                  download
+                  download={
+                    job.mode === 'browser-simulated'
+                      ? `${assets.projectName}_export_preview.html`
+                      : `kadr_${settings.resolution}_${settings.aspectRatio.replace(':', 'x')}.mp4`
+                  }
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-[#111317] bg-[#E5A43B] hover:bg-[#EEB454] rounded transition-colors"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  Download MP4
+                  {job.mode === 'browser-simulated' ? 'Download HTML Preview' : 'Download MP4'}
                 </a>
               </div>
             )}

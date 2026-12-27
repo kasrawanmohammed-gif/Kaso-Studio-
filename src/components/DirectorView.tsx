@@ -2,6 +2,7 @@ import { Check, Copy, Download, Play, Wand2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type { EditDecisionList, ProjectAssets, SystemCapabilities } from '../shared/types.ts';
 import { detectTextDirection, formatTimecode } from '../data/sampleProject.ts';
+import { safeFetchJson } from '../utils/safeFetchJson.ts';
 
 interface DirectorViewProps {
   assets: ProjectAssets;
@@ -33,17 +34,23 @@ export function DirectorView({
     setLoading(true);
     setError(null);
     try {
-      const response = await fetch('/api/director/plan', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ assets, customDirective: directive }),
-      });
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || 'AI Director request failed.');
+      const result = await safeFetchJson<{ edl?: EditDecisionList; error?: string }>(
+        '/api/director/plan',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ assets, customDirective: directive }),
+        }
+      );
+      if (!result.ok) {
+        throw new Error(
+          result.isJson
+            ? result.error || 'AI Director request failed.'
+            : 'AI Director API is unavailable on this static preview host. Edit the EDL directly below or run the full-stack server locally.'
+        );
       }
-      if (data.edl) {
-        onEdlChange(data.edl as EditDecisionList);
+      if (result.data?.edl) {
+        onEdlChange(result.data.edl);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to reach AI Director API.');
