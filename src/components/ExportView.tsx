@@ -1,4 +1,4 @@
-import { Check, Copy, Download, Film, Terminal } from 'lucide-react';
+import { Check, Copy, Download, Film, Terminal, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   EditDecisionList,
@@ -8,70 +8,14 @@ import type {
   SystemCapabilities,
 } from '../shared/types.ts';
 import { formatBytes } from '../data/sampleProject.ts';
+import {
+  pickSupportedVideoFormat,
+  startBrowserVideoRecording,
+  type BrowserRecordingHandle,
+} from '../utils/browserVideoRecorder.ts';
 import { renderMotionOverlayPng } from '../utils/canvasCompositor.ts';
 import { safeFetchJson } from '../utils/safeFetchJson.ts';
 import { buildFfmpegCommandPreview, resolveOutputDimensions } from '../worker/ffmpegCommand.ts';
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function buildStandalonePreviewHtml(
-  edl: EditDecisionList,
-  settings: ExportSettings,
-  command: string
-): string {
-  const dims = resolveOutputDimensions(settings.resolution, settings.aspectRatio);
-  const shotRows = edl.shots
-    .map(
-      (s) =>
-        `<tr><td>${s.index + 1}</td><td>${escapeHtml(s.label)}</td><td>${s.timelineStartSec.toFixed(1)}s</td><td>${s.durationSec.toFixed(1)}s</td><td>${escapeHtml(s.transitionIn)}</td></tr>`
-    )
-    .join('');
-  const layerRows = edl.motionLayers
-    .map(
-      (l) =>
-        `<tr><td dir="${l.direction === 'rtl' ? 'rtl' : 'ltr'}">${escapeHtml(l.text)}</td><td>${l.direction.toUpperCase()}</td><td>${escapeHtml(l.fontFamily)}</td><td>${l.startSec.toFixed(1)}s – ${(l.startSec + l.durationSec).toFixed(1)}s</td></tr>`
-    )
-    .join('');
-
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<title>${escapeHtml(edl.projectTitle)} — Kadr Studio Export Preview</title>
-<style>
-  body{margin:0;padding:32px;background:#0e1013;color:#f0f2f5;font-family:system-ui,-apple-system,sans-serif;line-height:1.5}
-  .wrap{max-width:920px;margin:0 auto}
-  h1{font-size:24px;margin:0 0 6px}
-  .meta{color:#8c96a6;font-size:13px;font-family:ui-monospace,monospace;margin-bottom:24px}
-  h2{font-size:15px;margin:24px 0 8px;color:#e5a43b}
-  table{width:100%;border-collapse:collapse;background:#15181e;border:1px solid #232832;font-size:13px}
-  th,td{padding:10px 12px;border-bottom:1px solid #232832;text-align:left}
-  th{color:#8c96a6;font-weight:500}
-  pre{background:#0c0e12;border:1px solid #232832;padding:14px;border-radius:8px;overflow:auto;font-size:12px;color:#cbd5e1}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <h1>${escapeHtml(edl.projectTitle)}</h1>
-  <div class="meta">${dims.width}x${dims.height} · ${settings.aspectRatio} · ${settings.fps}fps · ${settings.codec.toUpperCase()} · CRF ${settings.crf} · ${edl.totalDurationSec.toFixed(1)}s</div>
-  <p>${escapeHtml(edl.summary)}</p>
-  <h2>Shot Sequence (${edl.shots.length})</h2>
-  <table><thead><tr><th>#</th><th>Label</th><th>Start</th><th>Duration</th><th>Transition</th></tr></thead><tbody>${shotRows}</tbody></table>
-  <h2>Motion &amp; RTL Typography Layers (${edl.motionLayers.length})</h2>
-  <table><thead><tr><th>Text</th><th>Direction</th><th>Font</th><th>Window</th></tr></thead><tbody>${layerRows}</tbody></table>
-  <h2>FFmpeg filter_complex Command</h2>
-  <pre>${escapeHtml(command)}</pre>
-</div>
-</body>
-</html>`;
-}
 
 interface ExportViewProps {
   assets: ProjectAssets;
@@ -93,26 +37,32 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
   });
 
   const [job, setJob] = useState<ExportJobStatus | null>(null);
+  const [downloadFilename, setDownloadFilename] = useState<string>('kadr_export.mp4');
+  const [recordingExt, setRecordingExt] = useState<'mp4' | 'webm' | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
-  const simTimersRef = useRef<number[]>([]);
-  const previewBlobUrlRef = useRef<string | null>(null);
+  const recordingHandleRef = useRef<BrowserRecordingHandle | null>(null);
+  const videoBlobUrlRef = useRef<string | null>(null);
 
-  const clearSimulation = useCallback(() => {
-    simTimersRef.current.forEach((id) => window.clearTimeout(id));
-    simTimersRef.current = [];
+  const supportedFormat = useMemo(() => pickSupportedVideoFormat(), []);
+
+  const cancelActiveRecording = useCallback(() => {
+    if (recordingHandleRef.current) {
+      recordingHandleRef.current.cancel();
+      recordingHandleRef.current = null;
+    }
   }, []);
 
   useEffect(() => {
     return () => {
-      clearSimulation();
-      if (previewBlobUrlRef.current) {
-        URL.revokeObjectURL(previewBlobUrlRef.current);
+      cancelActiveRecording();
+      if (videoBlobUrlRef.current) {
+        URL.revokeObjectURL(videoBlobUrlRef.current);
       }
     };
-  }, [clearSimulation]);
+  }, [cancelActiveRecording]);
 
   // Sync mode when capability probe arrives
   useEffect(() => {
@@ -123,7 +73,7 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
     }
   }, [capabilities]);
 
-  // Poll running server FFmpeg export job (never poll simulated client-side jobs)
+  // Poll running server FFmpeg export job (never poll browser-recorded jobs)
   useEffect(() => {
     if (
       !job ||
@@ -167,117 +117,143 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
     return buildFfmpegCommandPreview(edl, settings, { inputFiles });
   }, [edl, settings, assets.rawVideos]);
 
-  const runLocalSimulation = useCallback(
-    (fallbackReason?: string) => {
-      clearSimulation();
-      if (previewBlobUrlRef.current) {
-        URL.revokeObjectURL(previewBlobUrlRef.current);
-        previewBlobUrlRef.current = null;
+  const triggerDownload = (url: string, filename: string) => {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  };
+
+  const runBrowserVideoExport = useCallback(
+    async (fallbackReason?: string) => {
+      cancelActiveRecording();
+      if (videoBlobUrlRef.current) {
+        URL.revokeObjectURL(videoBlobUrlRef.current);
+        videoBlobUrlRef.current = null;
       }
 
-      const jobId = `sim_${Date.now().toString(36)}`;
+      const jobId = `rec_${Date.now().toString(36)}`;
       const nowStamp = () => new Date().toISOString().slice(11, 19);
-      const dims = resolveOutputDimensions(settings.resolution, settings.aspectRatio);
-      const initialLogs = [
-        `[${nowStamp()}] ${
-          fallbackReason
-            ? fallbackReason
-            : 'Running client-side simulated export in memory (no backend required).'
-        }`,
-        `[${nowStamp()}] Target: ${settings.resolution} (${dims.width}x${dims.height}) · ${settings.aspectRatio} @ ${settings.fps}fps · ${settings.codec.toUpperCase()} CRF ${settings.crf}`,
-        `[${nowStamp()}] Queued ${edl.shots.length} shots, ${settings.burnInMotion ? edl.motionLayers.length : 0} motion layers, ${settings.applyColorGrade ? edl.colorNodes.length : 0} color nodes.`,
-      ];
+      const initialLogs: string[] = [];
+      if (fallbackReason) initialLogs.push(`[${nowStamp()}] ${fallbackReason}`);
 
+      setRecordingExt(null);
       setJob({
         jobId,
         status: 'running',
         mode: 'browser-simulated',
-        progress: 6,
-        phase: 'Initializing browser simulation',
+        progress: 0,
+        phase: `Preparing canvas recorder (0.0s / ${edl.totalDurationSec.toFixed(1)}s)`,
         logs: initialLogs,
         filterComplex: previewCmd.filterComplex,
         durationSec: edl.totalDurationSec,
         startedAt: new Date().toISOString(),
       });
 
-      const htmlContent = buildStandalonePreviewHtml(edl, settings, previewCmd.command);
-      const previewBlob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
-      const previewUrl = URL.createObjectURL(previewBlob);
-      previewBlobUrlRef.current = previewUrl;
+      const appendLog = (msg: string) => {
+        setJob((prev) =>
+          prev && prev.jobId === jobId
+            ? { ...prev, logs: [...prev.logs, `[${nowStamp()}] ${msg}`] }
+            : prev
+        );
+      };
 
-      const stages: Array<{ ms: number; pct: number; phase: string; log: string }> = [
-        {
-          ms: 380,
-          pct: 22,
-          phase: 'Validating EDL & trim points',
-          log: `Verified ${edl.shots.length} contiguous shots totaling ${edl.totalDurationSec.toFixed(1)}s and ${edl.beatMarkers.length} beat markers.`,
+      const handle = startBrowserVideoRecording({
+        assets,
+        edl,
+        settings,
+        onLog: appendLog,
+        onProgress: ({ elapsedSec, totalSec, pct, extension }) => {
+          setRecordingExt(extension);
+          setJob((prev) =>
+            prev && prev.jobId === jobId
+              ? {
+                  ...prev,
+                  progress: pct,
+                  phase: `Recording ${extension.toUpperCase()} (${elapsedSec.toFixed(1)}s / ${totalSec.toFixed(1)}s)`,
+                }
+              : prev
+          );
         },
-        {
-          ms: 860,
-          pct: 48,
-          phase: settings.burnInMotion ? 'Simulating RTL/LTR overlay pass' : 'Skipping motion overlays',
-          log: settings.burnInMotion
-            ? `Prepared ${edl.motionLayers.length} shaped motion overlays (${edl.motionLayers.filter((l) => l.direction === 'rtl').length} RTL).`
-            : 'Burn-in motion graphics unchecked; clean plate output only.',
-        },
-        {
-          ms: 1420,
-          pct: 74,
-          phase: settings.applyColorGrade ? 'Compiling color & finishing nodes' : 'Bypassing color grade',
-          log: settings.applyColorGrade
-            ? `Built eq/colorbalance/grain/vignette chain for ${edl.colorNodes.length} DaVinci-style nodes.`
-            : 'Color grade nodes bypassed.',
-        },
-        {
-          ms: 1960,
-          pct: 92,
-          phase: settings.includeAudio ? 'Simulating 48 kHz AAC audio mux' : 'Outputting video-only stream',
-          log: settings.includeAudio
-            ? `Mapped ${edl.audioMix.duckingWindows.length} audio ducking windows with faststart moov atom.`
-            : 'Audio track muted per export preset.',
-        },
-        {
-          ms: 2380,
-          pct: 100,
-          phase: 'Simulation complete (HTML preview ready)',
-          log: 'Generated standalone HTML export preview. Run locally with Node.js + FFmpeg to encode a binary .mp4.',
-        },
-      ];
-
-      stages.forEach((stage) => {
-        const timerId = window.setTimeout(() => {
-          setJob((prev) => {
-            if (!prev || prev.jobId !== jobId) return prev;
-            const nextLogs = [...prev.logs, `[${nowStamp()}] ${stage.log}`];
-            const done = stage.pct >= 100;
-            return {
-              ...prev,
-              progress: stage.pct,
-              phase: stage.phase,
-              logs: nextLogs,
-              status: done ? 'completed' : 'running',
-              outputUrl: done ? previewUrl : prev.outputUrl,
-              outputSizeBytes: done ? previewBlob.size : prev.outputSizeBytes,
-              completedAt: done ? new Date().toISOString() : undefined,
-            };
-          });
-        }, stage.ms);
-        simTimersRef.current.push(timerId);
       });
+      recordingHandleRef.current = handle;
+
+      try {
+        const result = await handle.promise;
+        recordingHandleRef.current = null;
+        videoBlobUrlRef.current = result.objectUrl;
+        setDownloadFilename(result.filename);
+        setRecordingExt(result.extension);
+
+        setJob((prev) =>
+          prev && prev.jobId === jobId
+            ? {
+                ...prev,
+                status: 'completed',
+                progress: 100,
+                phase: `Recorded ${result.filename} (${result.width}×${result.height}, ${result.durationSec.toFixed(1)}s)`,
+                outputUrl: result.objectUrl,
+                outputSizeBytes: result.blob.size,
+                completedAt: new Date().toISOString(),
+                logs: [
+                  ...prev.logs,
+                  `[${nowStamp()}] Finalized ${result.mimeType} (${(result.blob.size / 1_000_000).toFixed(2)} MB)${result.hasAudio ? ' with Web Audio mix' : ''}. Triggering download.`,
+                ],
+              }
+            : prev
+        );
+
+        triggerDownload(result.objectUrl, result.filename);
+      } catch (err) {
+        recordingHandleRef.current = null;
+        const msg = err instanceof Error ? err.message : 'Browser recording failed.';
+        if (msg === 'CANCELLED') {
+          setJob((prev) =>
+            prev && prev.jobId === jobId
+              ? {
+                  ...prev,
+                  status: 'failed',
+                  progress: 0,
+                  phase: 'Recording cancelled',
+                  logs: [...prev.logs, `[${nowStamp()}] Recording cancelled by user.`],
+                }
+              : prev
+          );
+          return;
+        }
+        setError(msg);
+        setJob((prev) =>
+          prev && prev.jobId === jobId
+            ? {
+                ...prev,
+                status: 'failed',
+                progress: 0,
+                phase: 'Browser recording unavailable',
+                error: msg,
+                logs: [...prev.logs, `[${nowStamp()}] ERROR: ${msg}`],
+              }
+            : prev
+        );
+      }
     },
-    [clearSimulation, edl, previewCmd.command, previewCmd.filterComplex, settings]
+    [assets, cancelActiveRecording, edl, previewCmd.filterComplex, settings]
   );
 
+  function handleCancelClick() {
+    cancelActiveRecording();
+  }
+
   async function handleStartExport() {
-    clearSimulation();
+    cancelActiveRecording();
     setSubmitting(true);
     setError(null);
     setJob(null);
 
-    // Run Simulated Fallback directly in memory without calling any backend API route
     if (settings.mode === 'browser-simulated') {
-      runLocalSimulation();
       setSubmitting(false);
+      await runBrowserVideoExport();
       return;
     }
 
@@ -316,9 +292,9 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
       });
 
       if (!result.isJson || result.status === 404 || result.status === 501 || result.status === 503) {
-        // Static hosting (e.g. Vercel) returned HTML/plain text or no backend worker — fall back gracefully
-        runLocalSimulation(
-          `Server FFmpeg worker unavailable on this host (status ${result.status || 'offline'}). Switched to local browser simulation.`
+        setSubmitting(false);
+        await runBrowserVideoExport(
+          `Server FFmpeg worker unavailable on this host (${result.status || 'offline'}). Switching to real browser canvas recorder.`
         );
         return;
       }
@@ -327,11 +303,14 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
         throw new Error(result.error || 'Export request failed.');
       }
 
+      setDownloadFilename(`kadr_${settings.resolution}_${settings.aspectRatio.replace(':', 'x')}.mp4`);
+      setRecordingExt('mp4');
       setJob(result.data);
     } catch (err) {
-      // Network error or unreachable server — fall back gracefully without raw JSON parse errors
       const message = err instanceof Error ? err.message : 'Server worker unreachable.';
-      runLocalSimulation(`Could not reach FFmpeg worker (${message}). Running local browser simulation.`);
+      setSubmitting(false);
+      await runBrowserVideoExport(`Could not reach FFmpeg worker (${message}). Switching to real browser canvas recorder.`);
+      return;
     } finally {
       setSubmitting(false);
     }
@@ -399,13 +378,15 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
                     : 'text-[#8C96A6] hover:text-[#D5DBE5]'
                 }`}
               >
-                Simulated Fallback
+                Browser Recorder
               </button>
             </div>
             <p className="text-[11px] text-[#7C8698]">
               {settings.mode === 'ffmpeg-server'
                 ? 'Spawns the Node.js FFmpeg worker to encode a downloadable H.264/AAC .mp4.'
-                : 'Runs a safe browser-only progress & log simulation without invoking FFmpeg.'}
+                : supportedFormat
+                  ? `Records real frames via HTML5 Canvas + MediaRecorder (${supportedFormat.extension.toUpperCase()}) directly in your browser.`
+                  : 'MediaRecorder is unavailable in this browser — use Copy Command below for FFmpeg H.264 export.'}
             </p>
           </div>
 
@@ -523,22 +504,34 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
             <span>{edl.totalDurationSec.toFixed(1)}s duration</span>
           </div>
 
-          <button
-            type="button"
-            disabled={submitting || job?.status === 'running'}
-            onClick={handleStartExport}
-            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-[#111317] bg-[#E5A43B] hover:bg-[#EEB454] rounded-md transition-colors cursor-pointer disabled:opacity-50"
-          >
-            <Film className="w-4 h-4" />
-            {submitting || job?.status === 'running'
-              ? 'Rendering...'
-              : settings.mode === 'ffmpeg-server'
-                ? 'Render Downloadable MP4'
-                : 'Run Simulated Export'}
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={submitting || job?.status === 'running'}
+              onClick={handleStartExport}
+              className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-[#111317] bg-[#E5A43B] hover:bg-[#EEB454] rounded-md transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <Film className="w-4 h-4" />
+              {submitting || job?.status === 'running'
+                ? 'Recording...'
+                : settings.mode === 'ffmpeg-server'
+                  ? 'Render Downloadable MP4'
+                  : `Record & Download ${supportedFormat ? supportedFormat.extension.toUpperCase() : 'Video'}`}
+            </button>
+            {job?.status === 'running' && job.mode === 'browser-simulated' && (
+              <button
+                type="button"
+                onClick={handleCancelClick}
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 text-xs font-medium text-[#F0F2F5] bg-[#222833] hover:bg-[#2C3442] border border-[#343C4B] rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+                Cancel
+              </button>
+            )}
+          </div>
 
           {error && (
-            <p className="text-xs text-[#F2B8B5]">{error}</p>
+            <p className="text-xs text-[#F2B8B5] leading-relaxed">{error}</p>
           )}
         </section>
 
@@ -550,7 +543,7 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
               <div className="space-y-0.5">
                 <h2 className="text-sm font-semibold text-[#F0F2F5]">Render Job Output</h2>
                 <p className="text-xs text-[#8C96A6]">
-                  {job ? job.phase : 'Ready to compile EDL into an H.264/AAC MP4 master.'}
+                  {job ? job.phase : 'Ready to compile EDL into an H.264/AAC MP4 master or recorded browser video.'}
                 </p>
               </div>
               {job && (
@@ -562,7 +555,7 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
 
             <div className="h-2 bg-[#0D0F13] rounded-full overflow-hidden">
               <div
-                className="h-full bg-[#E5A43B] transition-[width] duration-300"
+                className="h-full bg-[#E5A43B] transition-[width] duration-150"
                 style={{ width: `${job?.progress ?? 0}%` }}
               />
             </div>
@@ -571,21 +564,17 @@ export function ExportView({ assets, edl, capabilities }: ExportViewProps) {
               <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 bg-[#1B221D] border border-[#2D4434] rounded-md">
                 <div className="text-xs text-[#D5E6DA] tabular-nums">
                   {job.mode === 'browser-simulated'
-                    ? 'Standalone export preview ready'
+                    ? `Recorded ${(recordingExt ?? 'webm').toUpperCase()} video ready`
                     : 'Master encoded successfully'}
                   {job.outputSizeBytes ? ` · ${formatBytes(job.outputSizeBytes)}` : ''}
                 </div>
                 <a
                   href={job.outputUrl}
-                  download={
-                    job.mode === 'browser-simulated'
-                      ? `${assets.projectName}_export_preview.html`
-                      : `kadr_${settings.resolution}_${settings.aspectRatio.replace(':', 'x')}.mp4`
-                  }
+                  download={downloadFilename}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-[#111317] bg-[#E5A43B] hover:bg-[#EEB454] rounded transition-colors"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  {job.mode === 'browser-simulated' ? 'Download HTML Preview' : 'Download MP4'}
+                  Download {(recordingExt ?? 'mp4').toUpperCase()}
                 </a>
               </div>
             )}

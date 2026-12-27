@@ -295,8 +295,15 @@ export function renderFrameToCanvas(
   timeSec: number,
   imageCache: Map<string, HTMLImageElement>,
   clipUrlsById: Map<string, string>,
-  options?: { showSafeGuides?: boolean }
+  options?: {
+    showSafeGuides?: boolean;
+    applyColorGrade?: boolean;
+    burnInMotion?: boolean;
+  }
 ): void {
+  const applyGrade = options?.applyColorGrade !== false;
+  const drawMotion = options?.burnInMotion !== false;
+
   ctx.clearRect(0, 0, w, h);
   ctx.fillStyle = '#090B0E';
   ctx.fillRect(0, 0, w, h);
@@ -312,7 +319,7 @@ export function renderFrameToCanvas(
   const panX = shot.camera.panXStart + (shot.camera.panXEnd - shot.camera.panXStart) * eased;
   const panY = shot.camera.panYStart + (shot.camera.panYEnd - shot.camera.panYStart) * eased;
 
-  const colorNode = edl.colorNodes.find((n) => n.id === shot.colorNodeId);
+  const colorNode = applyGrade ? edl.colorNodes.find((n) => n.id === shot.colorNodeId) : undefined;
   const clipUrl = clipUrlsById.get(shot.clipId);
   const img = clipUrl ? imageCache.get(clipUrl) : undefined;
 
@@ -385,8 +392,10 @@ export function renderFrameToCanvas(
   drawColorFinishing(ctx, w, h, colorNode, timeSec);
 
   // Motion Graphics Layers
-  for (const layer of edl.motionLayers) {
-    drawMotionLayer(ctx, w, h, layer, timeSec);
+  if (drawMotion) {
+    for (const layer of edl.motionLayers) {
+      drawMotionLayer(ctx, w, h, layer, timeSec);
+    }
   }
 
   // Optional title-safe / action-safe guides
