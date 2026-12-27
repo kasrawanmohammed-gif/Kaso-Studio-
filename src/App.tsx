@@ -1,0 +1,84 @@
+import { useEffect, useState } from 'react';
+import { AssetsView } from './components/AssetsView.tsx';
+import { DirectorView } from './components/DirectorView.tsx';
+import { ExportView } from './components/ExportView.tsx';
+import { Header } from './components/Header.tsx';
+import { TimelineStudioView } from './components/TimelineStudioView.tsx';
+import { SAMPLE_EDL, SAMPLE_PROJECT_ASSETS } from './data/sampleProject.ts';
+import type {
+  EditDecisionList,
+  ProjectAssets,
+  SystemCapabilities,
+  WorkspaceTab,
+} from './shared/types.ts';
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('timeline');
+  const [assets, setAssets] = useState<ProjectAssets>(SAMPLE_PROJECT_ASSETS);
+  const [edl, setEdl] = useState<EditDecisionList>(SAMPLE_EDL);
+  const [capabilities, setCapabilities] = useState<SystemCapabilities | null>(null);
+
+  useEffect(() => {
+    let mounted = true;
+    fetch('/api/system/capabilities')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: SystemCapabilities | null) => {
+        if (mounted && data) setCapabilities(data);
+      })
+      .catch(() => {
+        // Leave capabilities null if server probe unavailable
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  function handleResetSample() {
+    setAssets(SAMPLE_PROJECT_ASSETS);
+    setEdl(SAMPLE_EDL);
+  }
+
+  return (
+    <div className="min-h-screen bg-[#0E1013] text-[#F0F2F5] flex flex-col">
+      <Header
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        onExportClick={() => setActiveTab('export')}
+      />
+
+      <main className="flex-1">
+        {activeTab === 'assets' && (
+          <AssetsView
+            assets={assets}
+            onUpdateAssets={setAssets}
+            onResetSample={handleResetSample}
+            onProceedToDirector={() => setActiveTab('director')}
+          />
+        )}
+        {activeTab === 'director' && (
+          <DirectorView
+            assets={assets}
+            edl={edl}
+            capabilities={capabilities}
+            onEdlChange={setEdl}
+            onOpenTimeline={() => setActiveTab('timeline')}
+          />
+        )}
+        {activeTab === 'timeline' && (
+          <TimelineStudioView
+            assets={assets}
+            edl={edl}
+            onEdlChange={setEdl}
+          />
+        )}
+        {activeTab === 'export' && (
+          <ExportView
+            assets={assets}
+            edl={edl}
+            capabilities={capabilities}
+          />
+        )}
+      </main>
+    </div>
+  );
+}

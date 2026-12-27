@@ -1,0 +1,6 @@
+{
+  "name": "Kadr Studio",
+  "description": "Full-stack AI video editing and motion graphics studio with folder ingestion, structured EDL planning, live canvas compositing, RTL typography, and real FFmpeg MP4 export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

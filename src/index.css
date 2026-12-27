@@ -1,0 +1,46 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", "Vazirmatn", "Noto Sans Arabic", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-rtl: "Vazirmatn", "Noto Sans Arabic", "Plus Jakarta Sans", sans-serif;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: #0e1013;
+    color: #f0f2f5;
+    font-family: var(--font-sans);
+    overflow-x: hidden;
+  }
+
+  /* Custom subtle dark studio scrollbars */
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #12151a;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #2b313c;
+    border-radius: 4px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #3b4352;
+  }
+
+  /* Clean studio range inputs */
+  input[type="range"] {
+    accent-color: #e5a43b;
+  }
+}
+
+.font-rtl {
+  font-family: var(--font-rtl);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
